@@ -6,8 +6,10 @@
 配额:附属节点 volume 恒为 0;它上面跑的流量每轮同步加回主节点会员的 up/down,于是主节点 s-ui
 自己的超额/到期/周期重置、面板流量、订阅里的已用量都把附属节点算在内。主节点停用会员 → 同步过去附属节点也停。
 回写流量靠 s-ui 的 editbulk 接受 up/down,只有 ≤1.5 行;≥1.6 起服务端不让改,回写后会核对,不生效就报错。
+分压:每台服务器(本机 + 各附属)自己的月流量配额。同步时读各台网卡收发累计,按账期记已用;
+订阅按「剩余配额」加权给每个会员定一台首选服务器(rank),见 rank 的注释。
 """
-import copy, json, os, secrets, threading, time, urllib.parse, uuid
+import copy, datetime, hashlib, json, math, os, secrets, threading, time, urllib.parse, uuid
 import requests
 
 SATELLITES_FILE = os.environ.get("SATELLITES_FILE", "")
@@ -17,6 +19,10 @@ SUI_HOST = os.environ.get("SUI_HOST", "")
 SYNC_INTERVAL = int(os.environ.get("SATELLITE_SYNC_INTERVAL", "120"))   # 秒
 FETCH_TIMEOUT = 6   # 拉附属节点订阅的超时;附属节点挂了不能拖垮主订阅
 MIRROR_DESC = "镜像自主节点,别在这里改"
+# 已用 ≥ 配额 × 此比例 → 不再当任何人的首选,只留作 fallback。订阅 12h 才刷新一次,余量要够扛这段
+QUOTA_DEMOTE = float(os.environ.get("QUOTA_DEMOTE", "0.9"))
+GB = 10**9   # 服务商的 GB 可能是 10^9 也可能是 2^30,按小的算 = 偏保守
+LOCAL = "local"   # 本机在流量记账/排序里的 key;附属节点用 url
 # 各附属节点每个会员上次看到的 up/down,算增量用。丢了只会少算(重新以当前值为起点),不会多算
 TRAFFIC_FILE = os.path.splitext(SATELLITES_FILE)[0] + ".traffic.json" if SATELLITES_FILE else ""
 
@@ -48,12 +54,15 @@ def public_view():
     """给面板看的版本:密码只告诉有没有,不回传。"""
     d = load()
     loc = d.get("local") or {}
+    used = _used(d, _load_traffic())
+    quota = lambda c, k: {"quota_gb": c.get("quota_gb", 0), "reset_day": c.get("reset_day", 1), "used": used.get(k, 0)}
     return {
-        "local": {"label": loc.get("label", ""), "user": loc.get("user", ""), "has_pass": bool(loc.get("pass"))},
+        "local": {"label": loc.get("label", ""), "user": loc.get("user", ""), "has_pass": bool(loc.get("pass")),
+                  **quota(loc, LOCAL)},
         "satellites": [{"label": s["label"], "url": s["url"], "user": s["user"], "has_pass": bool(s.get("pass")),
-                        "status": _status.get(s["url"])} for s in d.get("satellites", [])],
+                        "status": _status.get(s["url"]), **quota(s, s["url"])} for s in d.get("satellites", [])],
         "interval": SYNC_INTERVAL,
-        "prefer_satellites": bool(d.get("prefer_satellites")),
+        "demote": QUOTA_DEMOTE,
     }
 
 
@@ -66,7 +75,7 @@ def save(new):
         oldpass = {s["url"]: s.get("pass", "") for s in old.get("satellites", [])}
         loc_in = new.get("local") or {}
         loc = {"label": str(loc_in.get("label", "")).strip(), "user": str(loc_in.get("user", "")).strip(),
-               "pass": loc_in.get("pass") or (old.get("local") or {}).get("pass", "")}
+               "pass": loc_in.get("pass") or (old.get("local") or {}).get("pass", ""), **_quota_in(loc_in, "本机")}
         sats, seen = [], set()
         for s in new.get("satellites") or []:
             url = str(s.get("url", "")).strip().rstrip("/")
@@ -80,10 +89,77 @@ def save(new):
             if not (label and user and pw):
                 raise ValueError(f"{url}:前缀、账号、密码都要填")
             seen.add(url)
-            sats.append({"label": label, "url": url, "user": user, "pass": pw})
+            sats.append({"label": label, "url": url, "user": user, "pass": pw, **_quota_in(s, url)})
         if sats and not (loc["user"] and loc["pass"]):
             raise ValueError("有附属节点时必须填本机 s-ui 账号密码(同步要读会员列表)")
-        _write({"local": loc, "satellites": sats, "prefer_satellites": bool(new.get("prefer_satellites"))})
+        if sats and not all(c["quota_gb"] for c in (loc, *sats)):
+            raise ValueError("有附属节点时每台都要填月流量配额(分压按剩余配额分人)")
+        _write({"local": loc, "satellites": sats})
+
+
+def _quota_in(c, who):
+    try:
+        q, day = int(c.get("quota_gb") or 0), int(c.get("reset_day") or 1)
+    except (TypeError, ValueError):
+        raise ValueError(f"{who}:配额、重置日要填整数")
+    if q < 0 or not 1 <= day <= 28:
+        raise ValueError(f"{who}:配额 ≥ 0,重置日 1–28(29–31 号重置的填 28,宁早不晚)")
+    return {"quota_gb": q, "reset_day": day}
+
+
+# ── 分压:各台本账期已用、给会员排服务器 ─────────────────────────────────────
+def _cycle(reset_day, today=None):
+    """本账期起始日(每月 reset_day 号)。"""
+    t = today or datetime.date.today()
+    if t.day >= reset_day:
+        return t.replace(day=reset_day).isoformat()
+    first = t.replace(day=1) - datetime.timedelta(days=1)
+    return first.replace(day=reset_day).isoformat()
+
+
+def _net_add(state, key, total, reset_day):
+    """记一台的网卡收发累计(开机以来)。计数变小 = 重启过,当前值全算新增;跨账期已用清零。"""
+    net = state.setdefault("_net", {})
+    cyc, e = _cycle(reset_day), net.get(key)
+    if e is None:
+        net[key] = {"last": total, "used": 0, "cycle": cyc}   # 第一次见:从现在起算,之前的不知道
+        return
+    delta = total - e["last"] if total >= e["last"] else total
+    used = e["used"] if e["cycle"] == cyc else 0
+    net[key] = {"last": total, "used": used + delta, "cycle": cyc}
+
+
+def _net_total(sui):
+    n = sui.get("/status?r=net")["net"]
+    return n["recv"] + n["sent"]   # 不知道服务商单向还是双向计,按双向算 = 偏保守
+
+
+def _used(d, state):
+    """各台本账期已用字节;账期已过的记录算 0。"""
+    net, out = state.get("_net", {}), {}
+    for key, c in [(LOCAL, d.get("local") or {}), *((s["url"], s) for s in d.get("satellites", []))]:
+        e = net.get(key)
+        out[key] = e["used"] if e and e["cycle"] == _cycle(c.get("reset_day", 1)) else 0
+    return out
+
+
+def rank(member, keys):
+    """给会员排服务器,首选在前。加权最高随机权重(rendezvous):score = -w / ln(h),h 是 (会员, 服务器)
+    的稳定哈希 ∈ (0,1),w = 剩余配额。某台当首选的概率 ∝ 它的剩余配额;权重变化时只有临界的会员换台,
+    同一会员在一个订阅周期里出口国家不变。用超 QUOTA_DEMOTE 的排到最后(按已用比例)。"""
+    if len(keys) <= 1:
+        return list(keys)
+    d = load()
+    conf = {LOCAL: d.get("local") or {}, **{s["url"]: s for s in d.get("satellites", [])}}
+    used = _used(d, _load_traffic())
+
+    def sort_key(k):
+        q = conf[k]["quota_gb"] * GB   # 没配配额直接 KeyError:save 已保证有附属节点时必填
+        if used[k] >= q * QUOTA_DEMOTE:
+            return (0, -used[k] / q)
+        h = int.from_bytes(hashlib.sha256(f"{member}\0{k}".encode()).digest()[:8], "big")
+        return (1, -(q - used[k]) / math.log((h + 1) / (2**64 + 1)))
+    return sorted(keys, key=sort_key, reverse=True)
 
 
 # ── 订阅合并 ────────────────────────────────────────────────────────────────
@@ -95,7 +171,7 @@ def prefix(proxies, label):
 
 
 def fetch_proxies(username, extract, log):
-    """各附属节点上同名会员的节点(已加前缀)。单个附属节点失败只记日志,不影响其他。"""
+    """各附属节点上同名会员的节点(已加前缀),[(url, proxies)]。单个附属节点失败只记日志,不影响其他。"""
     out, synced = [], False
     for s in load().get("satellites", []):
         url = f"{s['url']}/get/{urllib.parse.quote(username, safe='')}"
@@ -112,7 +188,7 @@ def fetch_proxies(username, extract, log):
         if r.status_code != 200:
             log.warning("附属节点 %s 返回 HTTP %s: %s", s["url"], r.status_code, username)
             continue
-        out += prefix(extract(r.content.decode("utf-8", "replace")), s["label"])
+        out.append((s["url"], prefix(extract(r.content.decode("utf-8", "replace")), s["label"])))
     return out
 
 
@@ -192,7 +268,7 @@ def _sync_one(parent, s):
             sat.save("del", c["id"]); n_del += 1
     # 本轮新建的会员计数从 0 开始
     usage = {n: (have[n]["up"], have[n]["down"]) if n in have else (0, 0) for n in parent}
-    return f"{len(parent)} 人;新增 {n_new} 改 {n_edit} 删 {n_del}", usage
+    return f"{len(parent)} 人;新增 {n_new} 改 {n_edit} 删 {n_del}", usage, _net_total(sat)
 
 
 def _deltas(state, url, usage):
@@ -258,6 +334,7 @@ def sync_all(log):
         try:
             me = _Sui(SUI_API, loc.get("user", ""), loc.get("pass", ""), SUI_HOST or None)
             parent = {c["name"]: c for c in me.get("/load?lu=0").get("clients") or []}
+            me_net = _net_total(me)
         except Exception as e:
             # 读不到本机会员就一个都别动:空列表会被当成「全删」
             for s in sats:
@@ -266,10 +343,12 @@ def sync_all(log):
             return
         state = _load_traffic()
         before = copy.deepcopy(state)
+        _net_add(state, LOCAL, me_net, loc.get("reset_day", 1))
         total, per = {}, {}
         for s in sats:
             try:
-                msg, usage = _sync_one(parent, s)
+                msg, usage, net = _sync_one(parent, s)
+                _net_add(state, s["url"], net, s.get("reset_day", 1))
                 d = _deltas(state, s["url"], usage)
                 per[s["url"]] = sum(u + v for u, v in d.values())
                 for n, (u, v) in d.items():

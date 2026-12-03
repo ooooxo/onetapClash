@@ -346,10 +346,12 @@ def build_dns(direct_domains=None):
     }
 
 
-def build_clash_config(proxies, userinfo, mgmt_domain=None, extra=()):
-    # extra = 附属节点的节点,追加在本机节点之后;自动组里的先后见下方 auto_order
-    local_ids = {id(p) for p in proxies}
-    proxies = [*proxies, *extra]
+def build_clash_config(proxies, userinfo, mgmt_domain=None, extra=(), member=None):
+    # extra = [(附属节点 url, 它的节点)];自动组里的先后见下方 auto_order
+    server = {id(p): satellites.LOCAL for p in proxies}
+    for url, ps in extra:
+        server.update({id(p): url for p in ps})
+    proxies = [*proxies, *(p for _, ps in extra for p in ps)]
     rc = load_rules()
     # 修复前存下的坏 rules.json 在这里直接 500,不下发一份会被 mihomo 整体拒绝的配置
     groups_cfg, final = check_rules(rc)
@@ -396,9 +398,9 @@ def build_clash_config(proxies, userinfo, mgmt_domain=None, extra=()):
         return 2
     # 先按服务器、再按协议:同一台的快速 → 安全都挂了才换另一台。不能按协议分档交错排(附属快速 → 本机快速
     # → 附属安全):hy2 一抖 fallback 就换国家,同一会话一会儿美国一会儿日本,OpenAI/Meta 直接判地区不可用。
-    # 默认本机在前;面板开了「优先附属节点」则附属节点在前
-    local_last = bool(satellites.load().get("prefer_satellites"))
-    key = lambda p: ((id(p) in local_ids) == local_last, prio(p))
+    # 服务器的先后按会员分压(satellites.rank):每人一台首选,按各台剩余配额分人,免得全员压满一台
+    order = satellites.rank(member, list(dict.fromkeys(server.values())))
+    key = lambda p: (order.index(server[id(p)]), prio(p))
     auto_order = [p["name"] for p in sorted(proxies, key=key)]
 
     # 默认 fallback 而不是 url-test:url-test 只比 HTTP 延迟,不看丢包 —— hy2 延迟低但
@@ -488,7 +490,8 @@ def get_sub(username):
     # 本机节点 + 附属节点,按前缀区分;下发顺序由 build_clash_config 按自动组排
     satellites.prefix(proxies, (satellites.load().get("local") or {}).get("label", ""))
     extra = satellites.fetch_proxies(member, extract_proxies, app.logger) if member else []
-    return build_clash_config(proxies, resp.headers.get("Subscription-Userinfo", ""), _mgmt_domain(request.host), extra)
+    return build_clash_config(proxies, resp.headers.get("Subscription-Userinfo", ""), _mgmt_domain(request.host), extra,
+                              member)
 
 
 def _mgmt_domain(host):
