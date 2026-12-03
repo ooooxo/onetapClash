@@ -7,9 +7,11 @@ import Icon from './Icon.vue'
 // 附属节点:别的服务器上的 onetapclash。会员只在本机管,converter 定时镜像过去,
 // 订阅里追加它的节点(按前缀区分)。密码只写不读:留空 = 沿用已存的。
 // 每台填月流量配额:自动选择按剩余配额给会员分首选服务器(分压),用超阈值的只当备用。
-interface Quota { quota_gb: number; reset_day: number; used?: number }
+interface Quota { quota_gb: number; reset_day: number; used?: number; proj?: number | null }
+interface Member { name: string; server: string | null; rate: number }
 interface Sat extends Quota { label: string; url: string; user: string; pass: string; has_pass?: boolean; status?: { ok: boolean; at: number; msg: string } | null }
-const local = ref({ label: '', user: '', pass: '', has_pass: false, quota_gb: 0, reset_day: 1, used: 0 })
+const local = ref({ label: '', user: '', pass: '', has_pass: false, quota_gb: 0, reset_day: 1, used: 0, proj: null as number | null })
+const members = ref<Member[]>([])
 const sats = ref<Sat[]>([])
 const interval = ref(0)
 const demote = ref(0.9)
@@ -21,6 +23,7 @@ function apply(r: any) {
   sats.value = r.satellites.map((s: any) => ({ ...s, pass: '' }))
   interval.value = r.interval
   demote.value = r.demote
+  members.value = r.members
 }
 onMounted(async () => {
   try { apply(await convSatellites()) } catch (e: any) { loadErr.value = String(e?.message || e) }
@@ -28,6 +31,8 @@ onMounted(async () => {
 
 const add = () => sats.value.push({ label: '', url: 'https://', user: '', pass: '', quota_gb: 0, reset_day: 1 })
 const gb = (b = 0) => (b / 1e9).toFixed(b < 1e11 ? 1 : 0)
+const pct = (q: Quota) => q.proj == null ? '' : ` · 预计 ${Math.round(q.proj * 100)}%`
+const where = (k: string | null) => k === 'local' ? local.value.label || '本机' : sats.value.find(s => s.url === k)?.label || '—'
 const over = (q: Quota) => !!q.quota_gb && (q.used || 0) >= q.quota_gb * 1e9 * demote.value
 const ago = (t: number) => { const s = Math.round(Date.now() / 1000 - t); return s < 60 ? `${s} 秒前` : `${Math.round(s / 60)} 分钟前` }
 
@@ -61,7 +66,7 @@ async function saveAndSync() {
       </div>
       <div class="fld"><label>s-ui 密码</label><input v-model="local.pass" type="password" :placeholder="local.has_pass ? '已保存,留空不改' : '本机 s-ui 管理员密码'" /></div>
       <div class="frow">
-        <div class="fld"><label>月流量配额 GB <span class="use" :class="{ over: over(local) }">已用 {{ gb(local.used) }}</span></label><input v-model.number="local.quota_gb" type="number" min="0" /></div>
+        <div class="fld"><label>月流量配额 GB <span class="use" :class="{ over: over(local) }">已用 {{ gb(local.used) }}{{ pct(local) }}</span></label><input v-model.number="local.quota_gb" type="number" min="0" /></div>
         <div class="fld"><label>每月重置日</label><input v-model.number="local.reset_day" type="number" min="1" max="28" /></div>
       </div>
 
@@ -81,16 +86,25 @@ async function saveAndSync() {
           <div class="fld"><label>s-ui 密码</label><input v-model="s.pass" type="password" :placeholder="s.has_pass ? '已保存,留空不改' : '附属节点管理员密码'" /></div>
         </div>
         <div class="frow">
-          <div class="fld"><label>月流量配额 GB <span v-if="s.has_pass" class="use" :class="{ over: over(s) }">已用 {{ gb(s.used) }}</span></label><input v-model.number="s.quota_gb" type="number" min="0" /></div>
+          <div class="fld"><label>月流量配额 GB <span v-if="s.has_pass" class="use" :class="{ over: over(s) }">已用 {{ gb(s.used) }}{{ pct(s) }}</span></label><input v-model.number="s.quota_gb" type="number" min="0" /></div>
           <div class="fld"><label>每月重置日</label><input v-model.number="s.reset_day" type="number" min="1" max="28" /></div>
         </div>
       </div>
       <button class="addr" @click="add"><Icon name="add" :size="12" />添加附属节点</button>
+
+      <template v-if="members.length">
+        <div class="ssec">会员分配</div>
+        <div class="mem" v-for="m in members" :key="m.name">
+          <span>{{ m.name }}</span><span>{{ where(m.server) }}</span><span>{{ gb(m.rate) }} GB/天</span>
+        </div>
+      </template>
     </template>
   </div>
 </template>
 <style scoped>
 .hint{font-size:12px;color:var(--ink-3);margin-bottom:6px;line-height:1.6}
+.mem{display:grid;grid-template-columns:1fr auto 90px;gap:12px;font-size:12px;padding:5px 0;color:var(--ink-2);border-bottom:1px solid var(--sep)}
+.mem span:last-child{text-align:right;color:var(--ink-3);font-variant-numeric:tabular-nums}
 .use{float:right;color:var(--ink-4);font-weight:400}
 .use.over{color:var(--crit)}
 .ssec .chip{text-transform:none;letter-spacing:0}

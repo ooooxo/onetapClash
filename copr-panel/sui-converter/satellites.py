@@ -7,9 +7,9 @@
 自己的超额/到期/周期重置、面板流量、订阅里的已用量都把附属节点算在内。主节点停用会员 → 同步过去附属节点也停。
 回写流量靠 s-ui 的 editbulk 接受 up/down,只有 ≤1.5 行;≥1.6 起服务端不让改,回写后会核对,不生效就报错。
 分压:每台服务器(本机 + 各附属)自己的月流量配额。同步时读各台网卡收发累计,按账期记已用;
-订阅按「剩余配额」加权给每个会员定一台首选服务器(rank),见 rank 的注释。
+每个会员记 7 天日均用量,固定分到一台首选服务器(_pin),按「账期末预计用量 / 配额」均衡,见 _rebalance。
 """
-import copy, datetime, hashlib, json, math, os, secrets, threading, time, urllib.parse, uuid
+import collections, copy, datetime, json, os, secrets, threading, time, urllib.parse, uuid
 import requests
 
 SATELLITES_FILE = os.environ.get("SATELLITES_FILE", "")
@@ -23,6 +23,10 @@ MIRROR_DESC = "镜像自主节点,别在这里改"
 QUOTA_DEMOTE = float(os.environ.get("QUOTA_DEMOTE", "0.9"))
 GB = 10**9   # 服务商的 GB 可能是 10^9 也可能是 2^30,按小的算 = 偏保守
 LOCAL = "local"   # 本机在流量记账/排序里的 key;附属节点用 url
+NIC_FACTOR = 2    # 会员每走 1 字节,服务器网卡进出各 1 字节;配额按网卡计
+RATE_WINDOW = 7 * 86400   # 日均用量的统计窗口
+# 一次挪人至少把预计最满那台的比例降这么多才挪,防止两台之间来回挪(挪一次 = 那人换出口国家)
+REBALANCE_GAP = float(os.environ.get("REBALANCE_GAP", "0.05"))
 # 各附属节点每个会员上次看到的 up/down,算增量用。丢了只会少算(重新以当前值为起点),不会多算
 TRAFFIC_FILE = os.path.splitext(SATELLITES_FILE)[0] + ".traffic.json" if SATELLITES_FILE else ""
 
@@ -54,8 +58,10 @@ def public_view():
     """给面板看的版本:密码只告诉有没有,不回传。"""
     d = load()
     loc = d.get("local") or {}
-    used = _used(d, _load_traffic())
-    quota = lambda c, k: {"quota_gb": c.get("quota_gb", 0), "reset_day": c.get("reset_day", 1), "used": used.get(k, 0)}
+    state = _load_traffic()
+    used, proj, now = _used(d, state), state.get("_proj", {}), time.time()
+    quota = lambda c, k: {"quota_gb": c.get("quota_gb", 0), "reset_day": c.get("reset_day", 1), "used": used.get(k, 0),
+                          "proj": proj.get(k)}
     return {
         "local": {"label": loc.get("label", ""), "user": loc.get("user", ""), "has_pass": bool(loc.get("pass")),
                   **quota(loc, LOCAL)},
@@ -63,6 +69,8 @@ def public_view():
                         "status": _status.get(s["url"]), **quota(s, s["url"])} for s in d.get("satellites", [])],
         "interval": SYNC_INTERVAL,
         "demote": QUOTA_DEMOTE,
+        "members": sorted(({"name": m, "server": state.get("_pin", {}).get(m), "rate": _rate(e, now)}
+                           for m, e in state.get("_demand", {}).items()), key=lambda x: -x["rate"]),
     }
 
 
@@ -143,23 +151,80 @@ def _used(d, state):
     return out
 
 
+def _servers(d):
+    return {LOCAL: d.get("local") or {}, **{x["url"]: x for x in d.get("satellites", [])}}
+
+
+def _cycle_end(reset_day, now):
+    start = datetime.date.fromisoformat(_cycle(reset_day, datetime.date.fromtimestamp(now)))
+    y, m = divmod(start.month, 12)
+    return time.mktime(start.replace(year=start.year + y, month=m + 1).timetuple())
+
+
+def _track_demand(state, parent, now):
+    """每个会员的总用量(本机计数,已含附属节点回写)做成单调累计 acc,约每小时采一个点,留 7 天。
+    计数变小 = s-ui 周期重置或手动清零,当前值全算新增。"""
+    dem = state.setdefault("_demand", {})
+    for name in set(dem) - set(parent):
+        del dem[name]
+    for name, c in parent.items():
+        cur, e = c["up"] + c["down"], dem.get(name)
+        if e is None:
+            dem[name] = {"last": cur, "acc": 0, "samples": [[now, 0]]}
+            continue
+        e["acc"] += cur - e["last"] if cur >= e["last"] else cur
+        e["last"] = cur
+        if now - e["samples"][-1][0] >= 3600:
+            e["samples"].append([now, e["acc"]])
+        while len(e["samples"]) > 1 and now - e["samples"][1][0] >= RATE_WINDOW:
+            e["samples"].pop(0)
+
+
+def _rate(e, now):
+    """日均字节。不足 1 天按 1 天摊:刚上线时宁可低估,不因一小时的突发就挪人。"""
+    t0, a0 = e["samples"][0]
+    return (e["acc"] - a0) / max(now - t0, 86400) * 86400
+
+
+def _rebalance(d, state, now):
+    """新会员放到预计最空的那台;已有的每轮最多挪一人,从预计最满挪到最空,改善 ≥ REBALANCE_GAP 才挪。
+    预计比例 u = (本账期已用 + Σ 分到这台的人的日均 × NIC_FACTOR × 账期剩余天数) / 配额。"""
+    conf, dem = _servers(d), state.get("_demand", {})
+    pin = state.setdefault("_pin", {})
+    for m in [m for m, k in pin.items() if m not in dem or k not in conf]:
+        del pin[m]
+    used = _used(d, state)
+    q = {k: c["quota_gb"] * GB for k, c in conf.items()}   # 没配额直接 KeyError:save 已保证必填
+    left = {k: max(_cycle_end(c.get("reset_day", 1), now) - now, 0) / 86400 for k, c in conf.items()}
+    add = lambda m, k: _rate(dem[m], now) * NIC_FACTOR * left[k] / q[k]
+    u = {k: used[k] / q[k] for k in conf}
+    for m, k in pin.items():
+        u[k] += add(m, k)
+    n = collections.Counter(pin.values())
+    for m in sorted(set(dem) - set(pin), key=lambda m: -_rate(dem[m], now)):
+        k = min(conf, key=lambda k: (u[k] + add(m, k), n[k] / q[k]))   # 用量都是 0 时按人数/配额摊
+        pin[m] = k; u[k] += add(m, k); n[k] += 1
+    hi, lo = max(u, key=u.get), min(u, key=u.get)
+    moves = [(max(u[hi] - add(m, hi), u[lo] + add(m, lo)), m) for m, k in pin.items() if k == hi]
+    if moves:
+        after, m = min(moves)
+        if u[hi] - after >= REBALANCE_GAP:
+            pin[m] = lo
+    state["_proj"] = u   # 面板展示用(挪之前的预计)
+
+
 def rank(member, keys):
-    """给会员排服务器,首选在前。加权最高随机权重(rendezvous):score = -w / ln(h),h 是 (会员, 服务器)
-    的稳定哈希 ∈ (0,1),w = 剩余配额。某台当首选的概率 ∝ 它的剩余配额;权重变化时只有临界的会员换台,
-    同一会员在一个订阅周期里出口国家不变。用超 QUOTA_DEMOTE 的排到最后(按已用比例)。"""
+    """给会员排服务器,首选在前:分到的那台(_pin)在前,其余按已用比例;用超 QUOTA_DEMOTE 的排到最后。"""
     if len(keys) <= 1:
         return list(keys)
-    d = load()
-    conf = {LOCAL: d.get("local") or {}, **{s["url"]: s for s in d.get("satellites", [])}}
-    used = _used(d, _load_traffic())
+    d, state = load(), _load_traffic()
+    conf, used = _servers(d), _used(d, state)
+    pin = state.get("_pin", {}).get(member)
 
     def sort_key(k):
-        q = conf[k]["quota_gb"] * GB   # 没配配额直接 KeyError:save 已保证有附属节点时必填
-        if used[k] >= q * QUOTA_DEMOTE:
-            return (0, -used[k] / q)
-        h = int.from_bytes(hashlib.sha256(f"{member}\0{k}".encode()).digest()[:8], "big")
-        return (1, -(q - used[k]) / math.log((h + 1) / (2**64 + 1)))
-    return sorted(keys, key=sort_key, reverse=True)
+        frac = used[k] / (conf[k]["quota_gb"] * GB)
+        return (frac >= QUOTA_DEMOTE, k != pin, frac)
+    return sorted(keys, key=sort_key)
 
 
 # ── 订阅合并 ────────────────────────────────────────────────────────────────
@@ -349,14 +414,17 @@ def sync_all(log):
             try:
                 msg, usage, net = _sync_one(parent, s)
                 _net_add(state, s["url"], net, s.get("reset_day", 1))
-                d = _deltas(state, s["url"], usage)
-                per[s["url"]] = sum(u + v for u, v in d.values())
-                for n, (u, v) in d.items():
+                inc = _deltas(state, s["url"], usage)
+                per[s["url"]] = sum(u + v for u, v in inc.values())
+                for n, (u, v) in inc.items():
                     tu, tv = total.get(n, (0, 0)); total[n] = (tu + u, tv + v)
                 _status[s["url"]] = {"ok": True, "at": int(time.time()), "msg": msg}
             except Exception as e:
                 _status[s["url"]] = {"ok": False, "at": int(time.time()), "msg": str(e)}
                 log.error("附属节点 %s 同步失败: %r", s["url"], e)
+        now = time.time()
+        _track_demand(state, parent, now)
+        _rebalance(d, state, now)
         # 先记账再回写:回写调用失败就回滚读数下轮重来;进程恰好死在两步之间只会少算,不会重复扣
         _write_traffic(state)
         try:
